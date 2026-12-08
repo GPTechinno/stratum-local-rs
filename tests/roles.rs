@@ -1,0 +1,397 @@
+// Copyright (c) 2026 The Stratum Local Authors
+// SPDX-License-Identifier: BSD-2-Clause OR CC0-1.0
+
+//! Tests for `target`, `miner`, `proxy`, `server`, and `tokio` role support.
+
+use stratum_local::{
+    DIFF1_TARGET_LE, cmp_u256_le, max_target_le, min_target_le, nbits_to_target_le,
+    target_from_difficulty,
+};
+
+#[cfg(feature = "miner")]
+use stratum_local::{MAX_TXOUT_LEN, MiningJob};
+
+#[cfg(feature = "miner")]
+fn sample_witness_vout() -> [u8; 47] {
+    let mut out = [0u8; 47];
+    // 0-sat witness commitment OP_RETURN (38 bytes script: 6a 24 aa21a9ed + 32 zeros)
+    out[8] = 38;
+    out[9] = 0x6a;
+    out[10] = 0x24;
+    out[11] = 0xaa;
+    out[12] = 0x21;
+    out[13] = 0xa9;
+    out[14] = 0xed;
+    out
+}
+
+#[cfg(feature = "miner")]
+fn sample_job<'a>(prev_hash: &'a [u8; 32], template_vouts: &'a [u8]) -> MiningJob<'a> {
+    MiningJob {
+        job_id: 101,
+        version_rolling_mask: 0x1FFF_E000,
+        coinbase_version: 2,
+        coinbase_sequence: 0xFFFF_FFFF,
+        coinbase_lock_time: 0,
+        script_sig_head: &[0x03, 0x20, 0xa1, 0x07],
+        template_graffiti: b"/node/",
+        script_sig_tail: &[],
+        template_vout_count: 1,
+        template_vouts,
+        merkle_path: &[],
+        version: 0x2000_0000,
+        prev_hash,
+        ntime: 0x6553_F100,
+        nbits: 0x207F_FFFF, // regtest
+        height: 500_000,
+        total_sats: 312_500_000,
+        unallocated_sats: 312_500_000,
+        tx_count: 1,
+        coinbase_weight_budget: 8000,
+        graffiti_budget: 32,
+        script_sig_len: 0,
+    }
+}
+
+#[test]
+fn target_math_and_nbits_conversion() {
+    // Genesis / diff-1 compact target 0x1d00ffff == DIFF1_TARGET_LE
+    let diff1 = nbits_to_target_le(0x1d00_ffff).expect("valid nbits");
+    assert_eq!(diff1, DIFF1_TARGET_LE);
+
+    // Regtest 0x207fffff -> 0x7fffff << (8 * 29)
+    let regtest = nbits_to_target_le(0x207f_ffff).expect("valid regtest nbits");
+    assert_eq!(regtest[31], 0x7f);
+    assert_eq!(regtest[30], 0xff);
+    assert_eq!(regtest[29], 0xff);
+    assert_eq!(regtest[28], 0x00);
+
+    // Invalid nbits: zero, negative sign bit, overflow
+    assert!(nbits_to_target_le(0).is_none());
+    assert!(nbits_to_target_le(0x1d80_ffff).is_none());
+    assert!(nbits_to_target_le(0x2101_0000).is_none());
+
+    // target_from_difficulty(1.0) == DIFF1_TARGET_LE
+    let t1 = target_from_difficulty(1.0, &regtest);
+    assert_eq!(t1, DIFF1_TARGET_LE);
+    let t2 = target_from_difficulty(2.0, &regtest);
+    assert_eq!(cmp_u256_le(&t2, &t1), core::cmp::Ordering::Less);
+    assert_eq!(min_target_le(&t1, &t2), t2);
+    assert_eq!(max_target_le(&t1, &t2), t1);
+
+    // Clamped to pow_limit_le when diff is tiny
+    let clamped = target_from_difficulty(1e-20, &DIFF1_TARGET_LE);
+    assert_eq!(clamped, DIFF1_TARGET_LE);
+}
+
+#[cfg(feature = "miner")]
+mod miner_tests {
+    use super::*;
+    use stratum_local::{
+        InFlightShares, JobPrepError, SetTarget, TargetState, prepare_job,
+    };
+
+    #[test]
+    fn prepare_job_and_build_submit_share() {
+        let prev = [0x11u8; 32];
+        let vouts = sample_witness_vout();
+        let job = sample_job(&prev, &vouts);
+        let payout_script = [0x00u8, 0x14, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e];
+
+        let prepared = prepare_job(&job, &[0x01, 0x02], Some(&payout_script), b"forge")
+            .expect("valid open-mode job");
+        assert_eq!(prepared.job_id, 101);
+        assert!(prepared.has_miner_vout);
+        assert_eq!(prepared.total_vout_count, 2);
+        assert_eq!(prepared.miner_graffiti_len, 5);
+        assert_eq!(prepared.miner_extranonce(), &[0x01, 0x02]);
+
+        let mut vout_buf = [0u8; MAX_TXOUT_LEN];
+        let share = prepared.build_submit_share(
+            7,
+            3,
+            0xDEAD_BEEF,
+            job.ntime + 1,
+            0x0000_2000 | 0xFFFF_FFFF, // only mask bits should apply
+            b"forge",
+            Some(&payout_script),
+            &mut vout_buf,
+        );
+        assert_eq!(share.share_id, 7);
+        assert_eq!(share.target_id, 3);
+        assert_eq!(share.job_id, 101);
+        assert_eq!(share.version, 0x2000_0000 | 0x1FFF_E000);
+        assert_eq!(share.miner_graffiti, b"forge");
+        assert_eq!(share.miner_vout_count, 1);
+        assert_eq!(share.miner_vouts.len(), 8 + 1 + payout_script.len());
+    }
+
+    #[test]
+    fn closed_mode_and_error_paths() {
+        let prev = [0x22u8; 32];
+        let vouts = sample_witness_vout();
+        let mut job = sample_job(&prev, &vouts);
+        // Closed mode: head (4) + template_graffiti (6) + miner_extranonce (8) = 18
+        job.script_sig_len = 18;
+        job.graffiti_budget = 0;
+
+        let prepared = prepare_job(&job, &[0x01, 0x02], None, b"ignored")
+            .expect("closed mode pads extranonce");
+        assert_eq!(prepared.miner_graffiti_len, 0);
+        assert_eq!(prepared.miner_extranonce(), &[0x01, 0x02, 0, 0, 0, 0, 0, 0]);
+
+        // Zero nbits rejected
+        let mut bad = job;
+        bad.nbits = 0;
+        assert_eq!(
+            prepare_job(&bad, &[0x01], None, &[]),
+            Err(JobPrepError::ZeroNbits)
+        );
+
+        // Reward mismatch rejected
+        let mut bad = job;
+        bad.unallocated_sats = bad.total_sats - 1;
+        assert_eq!(
+            prepare_job(&bad, &[0x01], None, &[]),
+            Err(JobPrepError::RewardBalanceMismatch)
+        );
+    }
+
+    #[test]
+    fn target_state_and_in_flight_shares() {
+        let mut ts = TargetState::new();
+        assert_eq!(ts.target_id(), 0);
+        assert_eq!(*ts.target(), DIFF1_TARGET_LE);
+        assert!(ts.ready_for_jobs(0));
+        assert!(!ts.ready_for_jobs(1_000_000));
+
+        let custom = [0x42u8; 32];
+        ts.apply(&SetTarget {
+            target: &custom,
+            target_id: 5,
+        });
+        assert_eq!(ts.target_id(), 5);
+        assert_eq!(*ts.target(), custom);
+        assert!(ts.ready_for_jobs(1_000_000));
+
+        let mut inflight = InFlightShares::<2, u64>::new();
+        let s1 = inflight.allocate(10, 100).expect("slot 1");
+        let s2 = inflight.allocate(10, 200).expect("slot 2");
+        assert_ne!(s1, s2);
+        assert!(inflight.allocate(10, 300).is_none());
+        assert_eq!(inflight.take(10, s1), Some(100));
+        assert_eq!(inflight.take(10, s1), None);
+        assert_eq!(inflight.len(), 1);
+    }
+}
+
+#[cfg(all(feature = "miner", feature = "proxy", feature = "server"))]
+mod end_to_end_proxy_and_server_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use stratum_local::{
+        DuplicateShareFilter, ExtranonceAllocator, JobSpliceParams, ShareSpliceBuffers,
+        ShareValidationError, Vardiff, VardiffConfig, build_txout, is_looped_job, prepare_job,
+        splice_mining_job, splice_submit_share, validate_share_protocol,
+    };
+
+    #[test]
+    fn associative_proxy_splicing_matches_upstream_server_validation() {
+        let prev = [0xAAu8; 32];
+        let vouts = sample_witness_vout();
+        let upstream_job = sample_job(&prev, &vouts);
+
+        // Intermediary has upstream prefix E_up, adds graffiti G_mid, and takes a 1_000_000 sat fee output V_mid.
+        let mut mid_vout_buf = [0u8; MAX_TXOUT_LEN];
+        let mid_script = [0x51u8; 34]; // dummy P2TR-sized script
+        let mid_vout_len =
+            build_txout(1_000_000, &mid_script, &mut mid_vout_buf).expect("mid txout");
+        let params = JobSpliceParams {
+            upstream_extranonce: &[0x01, 0x02],
+            mid_graffiti: b"proxy/",
+            mid_vouts: &mid_vout_buf[..mid_vout_len],
+            mid_vout_count: 1,
+        };
+
+        let mut head_buf = [0u8; 100];
+        let mut tgraf_buf = [0u8; 100];
+        let mut vouts_buf = [0u8; 256];
+        let downstream_job = splice_mining_job(
+            &upstream_job,
+            &params,
+            &mut head_buf,
+            &mut tgraf_buf,
+            &mut vouts_buf,
+        )
+        .expect("valid splice");
+
+        assert_eq!(downstream_job.unallocated_sats, upstream_job.unallocated_sats - 1_000_000);
+        assert_eq!(downstream_job.template_vout_count, 2);
+        assert!(is_looped_job(&downstream_job, &upstream_job));
+        assert!(!is_looped_job(&upstream_job, &downstream_job));
+
+        // Downstream leaf miner prepares the spliced job with its own payout script + graffiti.
+        let miner_session_en = &[0x03u8];
+        let miner_script = [0x00u8, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+        let prepared = prepare_job(
+            &downstream_job,
+            miner_session_en,
+            Some(&miner_script),
+            b"miner",
+        )
+        .expect("miner prepares spliced job");
+
+        let mut miner_vout_buf = [0u8; MAX_TXOUT_LEN];
+        let down_share = prepared.build_submit_share(
+            1,
+            1,
+            42,
+            downstream_job.ntime,
+            0x0000_4000,
+            b"miner",
+            Some(&miner_script),
+            &mut miner_vout_buf,
+        );
+
+        // Intermediary re-splices the share for upstream submission.
+        let mut up_en = [0u8; 16];
+        let mut up_graf = [0u8; 64];
+        let mut up_vouts = [0u8; 256];
+        let up_share = splice_submit_share(
+            &down_share,
+            miner_session_en,
+            upstream_job.job_id,
+            9,
+            2,
+            &params,
+            0,
+            ShareSpliceBuffers {
+                extranonce_buf: &mut up_en,
+                graffiti_buf: &mut up_graf,
+                vouts_buf: &mut up_vouts,
+            },
+        )
+        .expect("valid share re-splice");
+
+        // Upstream server validates the re-spliced share against the ORIGINAL upstream_job.
+        let easy_target = [0xFFu8; 32];
+        let validated = validate_share_protocol(
+            &upstream_job,
+            &up_share,
+            params.upstream_extranonce,
+            Some(&easy_target),
+            &easy_target,
+        )
+        .expect("upstream server accepts re-spliced share");
+
+        // Exact Merkle root equality proves Section 6.2 associativity end-to-end!
+        assert_eq!(validated.merkle_root, prepared.merkle_root);
+        assert!(validated.meets_network_target);
+    }
+
+    #[test]
+    fn server_extranonce_vardiff_and_validation_rules() {
+        let now = Instant::now();
+        let alloc = ExtranonceAllocator::new(Duration::from_secs(120));
+        let l0 = alloc.allocate_at(now).expect("slot 0");
+        let l1 = alloc.allocate_at(now).expect("slot 1");
+        assert_ne!(l0.prefix, l1.prefix);
+
+        // Zero-share release bypasses quarantine
+        alloc.release_with_quarantine_at(l0.slot_id, false, now);
+        let l0_again = alloc.allocate_at(now).expect("reused immediately");
+        assert_eq!(l0_again.slot_id, l0.slot_id);
+
+        // Quarantined release is held until 120s pass
+        alloc.release_with_quarantine_at(l1.slot_id, true, now);
+        let l2 = alloc.allocate_at(now + Duration::from_secs(60)).expect("slot 2");
+        assert_ne!(l2.slot_id, l1.slot_id);
+        let l1_after = alloc
+            .allocate_at(now + Duration::from_secs(120))
+            .expect("slot 1 reaped");
+        assert_eq!(l1_after.slot_id, l1.slot_id);
+
+        // Vardiff: targetId retention, purging, and intermediary ceiling clamp
+        let regtest = nbits_to_target_le(0x207f_ffff).expect("regtest");
+        let mut vd = Vardiff::new_at(
+            VardiffConfig {
+                min_difficulty: 1.0,
+                start_difficulty: 1.0,
+                target_interval: Duration::from_secs(10),
+                pow_limit_le: regtest,
+                retained_targets: 4,
+            },
+            10_000_000_000, // 10 GH/s -> diff ~23.28
+            now,
+        );
+        let (tid1, t1) = vd.issue_target(&regtest);
+        assert_eq!(tid1, 1);
+
+        // Set upstream ceiling target to DIFF1 (easier than t1) -> clamps downward
+        vd.set_upstream_ceiling_target(Some(DIFF1_TARGET_LE));
+        let (tid2, t2) = vd.issue_target(&regtest);
+        assert_eq!(tid2, 2);
+        assert_eq!(t2, DIFF1_TARGET_LE);
+        assert_eq!(cmp_u256_le(&t1, &t2), core::cmp::Ordering::Less);
+
+        // Resolving tid2 purges tid1
+        assert_eq!(vd.resolve_target(tid2, &regtest), Some(t2));
+        assert_eq!(vd.resolve_target(tid1, &regtest), None);
+
+        // DuplicateShareFilter two-generation rotation
+        let mut dup = DuplicateShareFilter::new(2);
+        dup.insert([1u8; 32]);
+        dup.insert([2u8; 32]);
+        assert!(dup.contains(&[1u8; 32]));
+        dup.insert([3u8; 32]); // rotates [1, 2] to previous
+        assert!(dup.contains(&[1u8; 32]));
+        dup.insert([4u8; 32]);
+        dup.insert([5u8; 32]); // rotates [3, 4] to previous, drops [1, 2]
+        assert!(!dup.contains(&[1u8; 32]));
+        assert!(dup.contains(&[3u8; 32]));
+
+        // Stale target rejected unless block-target met
+        let prev = [0x33u8; 32];
+        let vouts = sample_witness_vout();
+        let job = sample_job(&prev, &vouts);
+        let prepared = prepare_job(&job, &[0x05], None, &[]).expect("job");
+        let mut vbuf = [0u8; MAX_TXOUT_LEN];
+        let share = prepared.build_submit_share(1, 99, 0, job.ntime, 0, &[], None, &mut vbuf);
+        let impossible_net = [0x00u8; 32];
+        assert_eq!(
+            validate_share_protocol(&job, &share, &[0x05], None, &impossible_net),
+            Err(ShareValidationError::StaleTarget)
+        );
+    }
+}
+
+#[cfg(feature = "tokio")]
+mod tokio_tests {
+    use stratum_local::{
+        MAX_FRAME_SIZE, RegisterRequest, StratumMessage, decode_payload, encode_frame, read_frame,
+        write_frame,
+    };
+
+    #[tokio::test]
+    async fn tokio_frame_roundtrip_and_eof() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let msg = StratumMessage::RegisterRequest(RegisterRequest {
+            user_identity: "rig01",
+            user_agent: "test/1.0",
+            nominal_hash_rate: 1_000_000,
+        });
+        let mut wire = [0u8; 256];
+        let len = encode_frame(&msg, &mut wire).expect("encode");
+
+        write_frame(&mut client, &wire[..len]).await.expect("write");
+        drop(client);
+
+        let mut rx = Vec::new();
+        assert!(read_frame(&mut server, &mut rx, MAX_FRAME_SIZE).await.expect("read"));
+        let decoded = decode_payload(&rx).expect("decode");
+        assert_eq!(decoded, msg);
+
+        // Clean EOF returns Ok(false)
+        assert!(!read_frame(&mut server, &mut rx, MAX_FRAME_SIZE).await.expect("eof"));
+    }
+}
