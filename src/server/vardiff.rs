@@ -24,6 +24,9 @@ const MAX_STEP_DOWN: f64 = 0.25;
 /// Minimum recommended share interval per Section 5 (1 second).
 const MIN_TARGET_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Default silence duration before stepping down difficulty (drought lifeline).
+const DEFAULT_DROUGHT_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Configuration for [`Vardiff`].
 #[derive(Debug, Clone, Copy)]
 pub struct VardiffConfig {
@@ -33,6 +36,8 @@ pub struct VardiffConfig {
     pub start_difficulty: f64,
     /// Target interval between valid shares (clamped to `>= 1s`).
     pub target_interval: Duration,
+    /// Silence duration before stepping difficulty down (`Duration::ZERO` disables).
+    pub drought_interval: Duration,
     /// Network `PoW` limit in 32-byte little-endian format.
     pub pow_limit_le: [u8; 32],
     /// Maximum number of retained `(target_id, target_le)` entries.
@@ -45,6 +50,7 @@ impl Default for VardiffConfig {
             min_difficulty: 1.0,
             start_difficulty: 1.0,
             target_interval: Duration::from_secs(15),
+            drought_interval: DEFAULT_DROUGHT_INTERVAL,
             pow_limit_le: DIFF1_TARGET_LE,
             retained_targets: DEFAULT_RETAINED_TARGETS,
         }
@@ -66,6 +72,7 @@ struct RetainedTarget {
 pub struct Vardiff {
     min_difficulty: f64,
     target_interval: Duration,
+    drought_interval: Duration,
     pow_limit_le: [u8; 32],
     upstream_ceiling_target_le: Option<[u8; 32]>,
     current_difficulty: f64,
@@ -73,6 +80,7 @@ pub struct Vardiff {
     max_retained: usize,
     retained: VecDeque<RetainedTarget>,
     window_start: Instant,
+    last_activity: Instant,
     shares_in_window: u32,
     window_min_hash_diff: f64,
 }
@@ -125,6 +133,7 @@ impl Vardiff {
         Self {
             min_difficulty: min_diff,
             target_interval,
+            drought_interval: cfg.drought_interval,
             pow_limit_le: cfg.pow_limit_le,
             upstream_ceiling_target_le: None,
             current_difficulty: diff,
@@ -132,6 +141,7 @@ impl Vardiff {
             max_retained,
             retained,
             window_start: now,
+            last_activity: now,
             shares_in_window: 0,
             window_min_hash_diff: 0.0,
         }
@@ -271,6 +281,7 @@ impl Vardiff {
         actual_hash_diff: Option<f64>,
         network_target_le: &[u8; 32],
     ) -> Option<(u8, [u8; 32])> {
+        self.last_activity = now;
         self.shares_in_window = self.shares_in_window.saturating_add(1);
         if let Some(d) = actual_hash_diff
             && (self.window_min_hash_diff <= 0.0 || d < self.window_min_hash_diff)
@@ -316,6 +327,52 @@ impl Vardiff {
             new_diff = observed_floor;
         }
         if !new_diff.is_finite() || (new_diff - self.current_difficulty).abs() < f64::EPSILON {
+            return None;
+        }
+
+        let old_effective = self.effective_target(network_target_le);
+        self.current_difficulty = new_diff;
+        let new_effective = self.effective_target(network_target_le);
+        if new_effective == old_effective {
+            return None;
+        }
+
+        Some(self.issue_target(network_target_le))
+    }
+
+    /// Evaluate share silence (drought) and step difficulty down if the session
+    /// has been silent for at least `drought_interval`.
+    ///
+    /// Returns `Some((target_id, target_le))` when a lower difficulty target
+    /// should be sent to the miner.
+    pub fn check_drought(&mut self, network_target_le: &[u8; 32]) -> Option<(u8, [u8; 32])> {
+        self.check_drought_at(Instant::now(), network_target_le)
+    }
+
+    /// Deterministic variant of [`Self::check_drought`] using caller-supplied `now`.
+    pub fn check_drought_at(
+        &mut self,
+        now: Instant,
+        network_target_le: &[u8; 32],
+    ) -> Option<(u8, [u8; 32])> {
+        if self.drought_interval.is_zero() {
+            return None;
+        }
+        let silence = now.saturating_duration_since(self.last_activity);
+        if silence < self.drought_interval {
+            return None;
+        }
+
+        let silence_secs = silence.as_secs_f64().max(0.001);
+        let factor = (self.target_interval.as_secs_f64() / silence_secs).clamp(MAX_STEP_DOWN, 0.5);
+        let new_diff = (self.current_difficulty * factor).max(self.min_difficulty);
+
+        self.window_start = now;
+        self.last_activity = now;
+        self.shares_in_window = 0;
+        self.window_min_hash_diff = 0.0;
+
+        if !new_diff.is_finite() || new_diff >= self.current_difficulty - f64::EPSILON {
             return None;
         }
 

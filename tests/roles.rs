@@ -321,6 +321,7 @@ mod end_to_end_proxy_and_server_tests {
                 target_interval: Duration::from_secs(10),
                 pow_limit_le: regtest,
                 retained_targets: 4,
+                ..VardiffConfig::default()
             },
             10_000_000_000, // 10 GH/s -> diff ~23.28
             now,
@@ -338,6 +339,14 @@ mod end_to_end_proxy_and_server_tests {
         // Resolving tid2 purges tid1
         assert_eq!(vd.resolve_target(tid2, &prod_net), Some(t2));
         assert_eq!(vd.resolve_target(tid1, &prod_net), None);
+
+        // Drought step-down after 60s of silence lowers difficulty toward min_difficulty
+        vd.set_upstream_ceiling_target(None);
+        let before_drought = vd.current_difficulty();
+        assert!(vd.check_drought_at(now + Duration::from_secs(30), &prod_net).is_none());
+        let stepped = vd.check_drought_at(now + Duration::from_secs(60), &prod_net);
+        assert!(stepped.is_some());
+        assert!(vd.current_difficulty() < before_drought);
 
         // DuplicateShareFilter two-generation rotation
         let mut dup = DuplicateShareFilter::new(2);
