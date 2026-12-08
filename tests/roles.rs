@@ -313,6 +313,7 @@ mod end_to_end_proxy_and_server_tests {
 
         // Vardiff: targetId retention, purging, and intermediary ceiling clamp
         let regtest = nbits_to_target_le(0x207f_ffff).expect("regtest");
+        let prod_net = target_from_difficulty(1_000.0, &DIFF1_TARGET_LE);
         let mut vd = Vardiff::new_at(
             VardiffConfig {
                 min_difficulty: 1.0,
@@ -324,19 +325,19 @@ mod end_to_end_proxy_and_server_tests {
             10_000_000_000, // 10 GH/s -> diff ~23.28
             now,
         );
-        let (tid1, t1) = vd.issue_target(&regtest);
+        let (tid1, t1) = vd.issue_target(&prod_net);
         assert_eq!(tid1, 1);
 
         // Set upstream ceiling target to DIFF1 (easier than t1) -> clamps downward
         vd.set_upstream_ceiling_target(Some(DIFF1_TARGET_LE));
-        let (tid2, t2) = vd.issue_target(&regtest);
+        let (tid2, t2) = vd.issue_target(&prod_net);
         assert_eq!(tid2, 2);
         assert_eq!(t2, DIFF1_TARGET_LE);
         assert_eq!(cmp_u256_le(&t1, &t2), core::cmp::Ordering::Less);
 
         // Resolving tid2 purges tid1
-        assert_eq!(vd.resolve_target(tid2, &regtest), Some(t2));
-        assert_eq!(vd.resolve_target(tid1, &regtest), None);
+        assert_eq!(vd.resolve_target(tid2, &prod_net), Some(t2));
+        assert_eq!(vd.resolve_target(tid1, &prod_net), None);
 
         // DuplicateShareFilter two-generation rotation
         let mut dup = DuplicateShareFilter::new(2);

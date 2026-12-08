@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::target::{DIFF1_TARGET_LE, cmp_u256_le, max_target_le, target_from_difficulty};
+use crate::target::{DIFF1_TARGET_LE, max_target_le, target_from_difficulty};
 
 /// Default number of recent `(target_id, target_le)` pairs retained per session.
 const DEFAULT_RETAINED_TARGETS: usize = 4;
@@ -148,24 +148,39 @@ impl Vardiff {
         self.upstream_ceiling_target_le = upstream_target_le;
     }
 
+    /// Current active target (the most recently issued target, if any).
+    #[must_use]
+    pub fn current_target(&self) -> Option<[u8; 32]> {
+        self.retained.back().map(|entry| entry.target_le)
+    }
+
     /// Compute the effective target for the current difficulty, applying the
-    /// Section 5 network target clamp (on production networks where
-    /// `network_target_le < DIFF1_TARGET_LE`) and any Section 6.1 upstream
-    /// ceiling target.
+    /// Section 5 network target clamp (`max(computed, network_target)`) and
+    /// any Section 6.1 upstream ceiling target.
     #[must_use]
     pub fn effective_target(&self, network_target_le: &[u8; 32]) -> [u8; 32] {
         let mut target = target_from_difficulty(self.current_difficulty, &self.pow_limit_le);
-        // Section 5: On production networks (networkDifficulty > 1, i.e.
-        // network_target < DIFF1_TARGET_LE), session target MUST NOT be harder
-        // than network_target.
-        if cmp_u256_le(network_target_le, &DIFF1_TARGET_LE) == core::cmp::Ordering::Less {
-            target = max_target_le(&target, network_target_le);
-        }
+        target = max_target_le(&target, network_target_le);
         // Section 6.1: Intermediary one-way ceiling clamp (T_down >= T_up).
         if let Some(ceiling) = &self.upstream_ceiling_target_le {
             target = max_target_le(&target, ceiling);
         }
         target
+    }
+
+    /// Re-evaluate clamping when a new job arrives with a tighter or looser
+    /// `network_target_le`, returning `Some((target_id, target_le))` if a new
+    /// `SetTarget` should be emitted.
+    pub fn on_new_network_target(
+        &mut self,
+        network_target_le: &[u8; 32],
+    ) -> Option<(u8, [u8; 32])> {
+        let desired = self.effective_target(network_target_le);
+        if self.current_target() == Some(desired) {
+            None
+        } else {
+            Some(self.issue_target(network_target_le))
+        }
     }
 
     /// Allocate the next `target_id` (`1..=255`, wrapping back to `1`), record
@@ -204,11 +219,7 @@ impl Vardiff {
             self.retained.pop_front();
         }
         let entry = self.retained.front()?;
-        let mut target = entry.target_le;
-        if cmp_u256_le(network_target_le, &DIFF1_TARGET_LE) == core::cmp::Ordering::Less {
-            target = max_target_le(&target, network_target_le);
-        }
-        Some(target)
+        Some(max_target_le(&entry.target_le, network_target_le))
     }
 
     /// Record an accepted share and return `Some((target_id, target_le))` if a
