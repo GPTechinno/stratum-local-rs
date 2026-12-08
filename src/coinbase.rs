@@ -107,6 +107,74 @@ pub fn read_compact_size(buf: &[u8], offset: &mut usize) -> Option<u64> {
     }
 }
 
+/// Parse one serialized Bitcoin `TxOut` (`nValue` + `CompactSize` + `scriptPubKey`)
+/// from `buf` starting at `*offset`, advancing `*offset` past the record.
+///
+/// Returns `Some((value_sats, script_pubkey))` or `None` if truncated.
+#[must_use]
+pub fn parse_txout<'a>(buf: &'a [u8], offset: &mut usize) -> Option<(u64, &'a [u8])> {
+    let val_end = offset.checked_add(8)?;
+    let value_bytes: [u8; 8] = buf.get(*offset..val_end)?.try_into().ok()?;
+    let mut cursor = val_end;
+    let value = u64::from_le_bytes(value_bytes);
+    let script_len = read_compact_size(buf, &mut cursor)?;
+    let script_len = usize::try_from(script_len).ok()?;
+    let script_end = cursor.checked_add(script_len)?;
+    let script = buf.get(cursor..script_end)?;
+    *offset = script_end;
+    Some((value, script))
+}
+
+/// Zero-allocation iterator over validated serialized `TxOut` records.
+#[derive(Debug, Clone)]
+pub struct TxOutIter<'a> {
+    raw: &'a [u8],
+    offset: usize,
+    remaining: u16,
+}
+
+impl<'a> Iterator for TxOutIter<'a> {
+    type Item = (u64, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let item = parse_txout(self.raw, &mut self.offset)?;
+        self.remaining -= 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = usize::from(self.remaining);
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for TxOutIter<'_> {}
+
+/// Validate that `raw` contains exactly `expected_count` well-formed serialized
+/// `TxOut` records with no trailing bytes, returning a zero-allocation iterator
+/// over `(value_sats, script_pubkey)` pairs.
+///
+/// Accepts `expected_count == 0` when `raw` is empty.
+#[must_use]
+pub fn iter_txouts(raw: &[u8], expected_count: u16) -> Option<TxOutIter<'_>> {
+    if expected_count == 0 {
+        return raw.is_empty().then_some(TxOutIter {
+            raw,
+            offset: 0,
+            remaining: 0,
+        });
+    }
+    validate_template_vouts(raw, expected_count)?;
+    Some(TxOutIter {
+        raw,
+        offset: 0,
+        remaining: expected_count,
+    })
+}
+
 /// Validate that `template_vouts` contains exactly `vout_count` well-formed
 /// serialized `TxOut` records with no trailing bytes, returning the sum of
 /// their `nValue` fields in satoshis.

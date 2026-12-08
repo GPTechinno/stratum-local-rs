@@ -144,3 +144,25 @@ pub fn target_from_difficulty(diff: f64, pow_limit_le: &[u8; 32]) -> [u8; 32] {
 
     min_target_le(&out, pow_limit_le)
 }
+
+/// Convert a 32-byte little-endian 256-bit target (or header hash) into its
+/// floating-point Bitcoin difficulty (`diff1_target / target`).
+///
+/// Returns `0.0` for an all-zero target.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn difficulty_from_target(target_le: &[u8; 32]) -> f64 {
+    // Accumulate the 256-bit LE integer as four u64 limbs into f64.
+    let mut val = 0.0f64;
+    for chunk in target_le.chunks_exact(8).rev() {
+        let mut limb_bytes = [0u8; 8];
+        limb_bytes.copy_from_slice(chunk);
+        let limb = u64::from_le_bytes(limb_bytes);
+        val = val * 18_446_744_073_709_551_616.0 + (limb as f64);
+    }
+    if val <= 0.0 || !val.is_finite() {
+        return 0.0;
+    }
+    let diff1_f64 = f64::from(0xFFFFu32) * (1u128 << 104) as f64 * (1u128 << 104) as f64;
+    diff1_f64 / val
+}

@@ -65,10 +65,10 @@ pub use crate::address::{AddressError, decode_script_pubkey};
 pub use crate::coinbase::{MerkleResult, compute_merkle_root, double_sha256, header_hash};
 pub use crate::coinbase::{
     CoinbaseParts, MAX_COINBASE_WEIGHT_NEED, MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPT_PUBKEY_LEN,
-    MAX_SCRIPTSIG_LEN, MAX_TXOUT_LEN, MIN_SCRIPTSIG_LEN, WITNESS_RESERVED_WEIGHT,
+    MAX_SCRIPTSIG_LEN, MAX_TXOUT_LEN, MIN_SCRIPTSIG_LEN, TxOutIter, WITNESS_RESERVED_WEIGHT,
     WITNESS_SCALE_FACTOR, build_block_header, build_txout, check_target, coinbase_weight_need,
-    compact_size_len, read_compact_size, stream_legacy_coinbase, validate_template_vouts,
-    vout_compact_size_delta, write_compact_size,
+    compact_size_len, iter_txouts, parse_txout, read_compact_size, stream_legacy_coinbase,
+    validate_template_vouts, vout_compact_size_delta, write_compact_size,
 };
 #[cfg(feature = "miner")]
 pub use crate::miner::{
@@ -90,13 +90,15 @@ pub use crate::server::{
     ShareValidationError, ValidatedShare, Vardiff, VardiffConfig, validate_share_protocol,
 };
 pub use crate::target::{
-    DIFF1_TARGET_LE, cmp_u256_le, max_target_le, min_target_le, nbits_to_target_le,
-    target_from_difficulty,
+    DIFF1_TARGET_LE, cmp_u256_le, difficulty_from_target, max_target_le, min_target_le,
+    nbits_to_target_le, target_from_difficulty,
 };
 #[cfg(feature = "embedded-io-async")]
 pub use crate::wire::{FrameBuffer, FrameError};
 #[cfg(feature = "tokio")]
-pub use crate::wire::{read_frame, write_frame};
+pub use crate::wire::{
+    decode_frame_io, encode_frame_vec, read_frame, write_frame, write_frame_timeout,
+};
 pub use crate::wire::{
     DISC_MINING_JOB, DISC_REGISTER_REQUEST, DISC_REGISTER_RESPONSE, DISC_SET_TARGET,
     DISC_SHARE_RESPONSE, DISC_SUBMIT_SHARE, DecodeError, EncodeError, MAX_FRAME_SIZE,

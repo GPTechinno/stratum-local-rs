@@ -7,7 +7,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::target::{DIFF1_TARGET_LE, max_target_le, target_from_difficulty};
+use crate::target::{
+    DIFF1_TARGET_LE, difficulty_from_target, max_target_le, target_from_difficulty,
+};
 
 /// Default number of recent `(target_id, target_le)` pairs retained per session.
 const DEFAULT_RETAINED_TARGETS: usize = 4;
@@ -72,6 +74,7 @@ pub struct Vardiff {
     retained: VecDeque<RetainedTarget>,
     window_start: Instant,
     shares_in_window: u32,
+    window_min_hash_diff: f64,
 }
 
 impl Vardiff {
@@ -130,6 +133,7 @@ impl Vardiff {
             retained,
             window_start: now,
             shares_in_window: 0,
+            window_min_hash_diff: 0.0,
         }
     }
 
@@ -225,7 +229,18 @@ impl Vardiff {
     /// Record an accepted share and return `Some((target_id, target_le))` if a
     /// new `SetTarget` should be emitted.
     pub fn record_share(&mut self, network_target_le: &[u8; 32]) -> Option<(u8, [u8; 32])> {
-        self.record_share_at(Instant::now(), network_target_le)
+        self.record_share_inner(Instant::now(), None, network_target_le)
+    }
+
+    /// Record an accepted share together with its 32-byte little-endian header
+    /// hash so upstream vardiff can ramp immediately when a downstream
+    /// intermediary filters shares at a higher difficulty (`D_down > D_up`).
+    pub fn record_share_with_hash(
+        &mut self,
+        header_hash_le: &[u8; 32],
+        network_target_le: &[u8; 32],
+    ) -> Option<(u8, [u8; 32])> {
+        self.record_share_with_hash_at(Instant::now(), header_hash_le, network_target_le)
     }
 
     /// Deterministic variant of [`Self::record_share`] using caller-supplied `now`.
@@ -234,7 +249,34 @@ impl Vardiff {
         now: Instant,
         network_target_le: &[u8; 32],
     ) -> Option<(u8, [u8; 32])> {
+        self.record_share_inner(now, None, network_target_le)
+    }
+
+    /// Deterministic variant of [`Self::record_share_with_hash`] using
+    /// caller-supplied `now`.
+    pub fn record_share_with_hash_at(
+        &mut self,
+        now: Instant,
+        header_hash_le: &[u8; 32],
+        network_target_le: &[u8; 32],
+    ) -> Option<(u8, [u8; 32])> {
+        let hash_diff = difficulty_from_target(header_hash_le);
+        let observed = (hash_diff > 0.0 && hash_diff.is_finite()).then_some(hash_diff);
+        self.record_share_inner(now, observed, network_target_le)
+    }
+
+    fn record_share_inner(
+        &mut self,
+        now: Instant,
+        actual_hash_diff: Option<f64>,
+        network_target_le: &[u8; 32],
+    ) -> Option<(u8, [u8; 32])> {
         self.shares_in_window = self.shares_in_window.saturating_add(1);
+        if let Some(d) = actual_hash_diff
+            && (self.window_min_hash_diff <= 0.0 || d < self.window_min_hash_diff)
+        {
+            self.window_min_hash_diff = d;
+        }
         let elapsed = now.saturating_duration_since(self.window_start);
         let target_window = self.target_interval.saturating_mul(RETARGET_MIN_SHARES);
 
@@ -242,20 +284,37 @@ impl Vardiff {
             return None;
         }
 
+        let shares = self.shares_in_window;
+        let min_hash_diff = self.window_min_hash_diff;
         let elapsed_secs = elapsed.as_secs_f64().max(0.001);
-        let actual_interval = elapsed_secs / f64::from(self.shares_in_window);
+        let actual_interval = elapsed_secs / f64::from(shares);
         let desired_interval = self.target_interval.as_secs_f64();
         let ratio = (desired_interval / actual_interval).clamp(MAX_STEP_DOWN, MAX_STEP_UP);
 
         self.window_start = now;
         self.shares_in_window = 0;
+        self.window_min_hash_diff = 0.0;
 
-        // Avoid noisy micro-adjustments within +/-20%.
-        if (0.8..=1.25).contains(&ratio) {
+        // Detect downstream filtering (D_down >> D_up): for N shares mined at
+        // D_down, E[min(H_i)] = D_down * N / (N - 1), so ((N - 1) / N) * min(H_i)
+        // is an unbiased estimate of D_down.
+        let observed_floor = if min_hash_diff > 0.0 && shares >= RETARGET_MIN_SHARES && shares > 1 {
+            let n = f64::from(shares);
+            min_hash_diff * ((n - 1.0) / n)
+        } else {
+            0.0
+        };
+        let observed_floor_jump = observed_floor >= self.current_difficulty * 2.5;
+
+        // Avoid noisy micro-adjustments within +/-20% unless jumping to observed floor.
+        if !observed_floor_jump && (0.8..=1.25).contains(&ratio) {
             return None;
         }
 
-        let new_diff = (self.current_difficulty * ratio).max(self.min_difficulty);
+        let mut new_diff = (self.current_difficulty * ratio).max(self.min_difficulty);
+        if observed_floor_jump && observed_floor > new_diff {
+            new_diff = observed_floor;
+        }
         if !new_diff.is_finite() || (new_diff - self.current_difficulty).abs() < f64::EPSILON {
             return None;
         }
