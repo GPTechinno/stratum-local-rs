@@ -75,6 +75,7 @@ pub struct Vardiff {
     drought_interval: Duration,
     pow_limit_le: [u8; 32],
     upstream_ceiling_target_le: Option<[u8; 32]>,
+    nominal_hash_rate: u64,
     current_difficulty: f64,
     next_target_id: u8,
     max_retained: usize,
@@ -136,6 +137,7 @@ impl Vardiff {
             drought_interval: cfg.drought_interval,
             pow_limit_le: cfg.pow_limit_le,
             upstream_ceiling_target_le: None,
+            nominal_hash_rate,
             current_difficulty: diff,
             next_target_id: 1,
             max_retained,
@@ -302,14 +304,17 @@ impl Vardiff {
         let desired_interval = self.target_interval.as_secs_f64();
         let ratio = (desired_interval / actual_interval).clamp(MAX_STEP_DOWN, MAX_STEP_UP);
 
-        self.window_start = now;
-        self.shares_in_window = 0;
-        self.window_min_hash_diff = 0.0;
-
-        // Detect downstream filtering (D_down >> D_up): for N shares mined at
-        // D_down, E[min(H_i)] = D_down * N / (N - 1), so ((N - 1) / N) * min(H_i)
-        // is an unbiased estimate of D_down.
-        let observed_floor = if min_hash_diff > 0.0 && shares >= RETARGET_MIN_SHARES && shares > 1 {
+        // Detect downstream filtering on intermediary sessions
+        // (`nominal_hash_rate == 0`, e.g. sl-router running D_down >> D_up):
+        // for N shares mined at D_down, E[min(H_i)] = D_down * N / (N - 1), so
+        // ((N - 1) / N) * min(H_i) is an unbiased Pareto estimate of D_down.
+        // Gating on `nominal_hash_rate == 0` prevents lucky hash streaks from
+        // causing false-positive jumps on direct miners.
+        let observed_floor = if self.nominal_hash_rate == 0
+            && min_hash_diff > 0.0
+            && shares >= RETARGET_MIN_SHARES
+            && shares > 1
+        {
             let n = f64::from(shares);
             min_hash_diff * ((n - 1.0) / n)
         } else {
@@ -317,7 +322,8 @@ impl Vardiff {
         };
         let observed_floor_jump = observed_floor >= self.current_difficulty * 2.5;
 
-        // Avoid noisy micro-adjustments within +/-20% unless jumping to observed floor.
+        // Avoid noisy micro-adjustments within +/-20% unless jumping to observed
+        // floor; keep the window open so Poisson sample size continues growing.
         if !observed_floor_jump && (0.8..=1.25).contains(&ratio) {
             return None;
         }
@@ -327,11 +333,17 @@ impl Vardiff {
             new_diff = observed_floor;
         }
         if !new_diff.is_finite() || (new_diff - self.current_difficulty).abs() < f64::EPSILON {
+            self.window_start = now;
+            self.shares_in_window = 0;
+            self.window_min_hash_diff = 0.0;
             return None;
         }
 
         let old_effective = self.effective_target(network_target_le);
         self.current_difficulty = new_diff;
+        self.window_start = now;
+        self.shares_in_window = 0;
+        self.window_min_hash_diff = 0.0;
         let new_effective = self.effective_target(network_target_le);
         if new_effective == old_effective {
             return None;

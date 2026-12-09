@@ -373,6 +373,55 @@ mod end_to_end_proxy_and_server_tests {
             Err(ShareValidationError::StaleTarget)
         );
     }
+
+    #[test]
+    fn vardiff_pareto_observed_floor_ramp_and_direct_miner_gate() {
+        use std::time::{Duration, Instant};
+        use stratum_local::target::{DIFF1_TARGET_LE, target_from_difficulty};
+
+        let net_target = [0x00u8; 32]; // high-difficulty network target
+        let cfg = VardiffConfig {
+            min_difficulty: 1.0,
+            start_difficulty: 1.0,
+            target_interval: Duration::from_secs(10),
+            pow_limit_le: DIFF1_TARGET_LE,
+            ..VardiffConfig::default()
+        };
+
+        // 1. Proxy / intermediary session (nominal_hash_rate == 0) submitting
+        //    shares filtered downstream at diff >= 100 while D_up = 1.0, even
+        //    at nominal 10s cadence (inside timing deadband).
+        let t0 = Instant::now();
+        let mut proxy_vd = Vardiff::new_at(cfg, 0, t0);
+        let h_100 = target_from_difficulty(100.0, &DIFF1_TARGET_LE);
+        let h_250 = target_from_difficulty(250.0, &DIFF1_TARGET_LE);
+
+        assert!(proxy_vd.record_share_with_hash_at(t0 + Duration::from_secs(10), &h_250, &net_target).is_none());
+        assert!(proxy_vd.record_share_with_hash_at(t0 + Duration::from_secs(20), &h_100, &net_target).is_none());
+        assert!(proxy_vd.record_share_with_hash_at(t0 + Duration::from_secs(30), &h_250, &net_target).is_none());
+        let retarget = proxy_vd.record_share_with_hash_at(t0 + Duration::from_secs(40), &h_250, &net_target);
+        assert!(retarget.is_some(), "intermediary should ramp to Pareto floor");
+        // ((4 - 1) / 4) * min(H_i) = 0.75 * 100.0 = 75.0
+        assert!(
+            (proxy_vd.current_difficulty() - 75.0).abs() < 0.5,
+            "expected ~75.0, got {}",
+            proxy_vd.current_difficulty()
+        );
+
+        // 2. Direct miner (nominal_hash_rate > 0) with a lucky 4-share streak
+        //    at nominal cadence MUST NOT jump via the Pareto floor estimator.
+        let mut direct_vd = Vardiff::new_at(cfg, 429_496_730, t0); // ~diff 1.0 at 10s
+        let initial_diff = direct_vd.current_difficulty();
+        for i in 1..=4u64 {
+            assert!(
+                direct_vd
+                    .record_share_with_hash_at(t0 + Duration::from_secs(10 * i), &h_100, &net_target)
+                    .is_none(),
+                "direct miner must not trigger Pareto floor jump on lucky streak"
+            );
+        }
+        assert!((direct_vd.current_difficulty() - initial_diff).abs() < f64::EPSILON);
+    }
 }
 
 #[cfg(feature = "tokio")]
